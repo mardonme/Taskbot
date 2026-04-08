@@ -4,78 +4,56 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a Telegram Task Management Bot (Vazifalarni Boshqarish Boti) written in Python. It manages tasks within Telegram groups with role-based permissions (Admin, Manager, Employee) and uses MongoDB for data persistence.
-
-## Environment Setup
-
-Required environment variables in `.env`:
-- `BOT_TOKEN` - Telegram bot token from @BotFather
-- `MONGO_URI` - MongoDB connection string (defaults to `mongodb://localhost:27017`)
+Telegram Task Management Bot (Vazifalarni Boshqarish Boti) in Python. Manages tasks within Telegram groups with role-based permissions and MongoDB persistence. The bot interface is entirely in **Uzbek**.
 
 ## Running the Bot
 
 ```bash
-python main.py
+pip install -r requirements.txt
+python bot_main.py
 ```
 
-Dependencies (install via pip):
-- `python-telegram-bot` - Telegram Bot API wrapper
-- `motor` - Async MongoDB driver
-- `apscheduler` - Task scheduling for reminders
+Required `.env` variables: `BOT_TOKEN`, `MONGO_URI` (defaults to `mongodb://localhost:27017`), `DB_NAME` (defaults to `task_bot`), `SUPER_ADMIN_ID`.
 
 ## Architecture
 
-### Database Structure (MongoDB)
+- **`bot_main.py`** — Main bot entry point. `TaskBot` class with all command/callback handlers, `send_reminders()` job, and `main()` wiring.
+- **`config.py`** — Single source of truth for constants: roles, statuses, FSM transitions, conversation states, rate limits, error messages.
+- **`services/`** — Database layer. `BaseService` → `UserService`, `GroupService`, `TaskService`. Each owns its collection and indexes.
+- **`utils/`** — `rate_limiter.py` (per-user request throttling), `validators.py` (input validation, deadline parsing, `format_task_card` HTML formatter).
+- **`main.py`** — Legacy monolithic version (not used).
 
-**Database:** `task_bot`
+### Task Workflow (FSM)
 
-**Collections:**
-- `users` - User profiles (user_id, username, first_name, last_name, last_active)
-- `tasks` - Task records (task_id, chat_id, assigned_by, assigned_to, description, status, created_at, deadline, completed_at, last_reminder)
-- `groups` - Group settings (chat_id, title, type, added_at, roles)
+Clean linear flow with reviewer gate:
+
+```
+Admin assigns → jarayonda (In Progress)
+Employee submits → tekshiruvda (Under Review)
+Reviewer approves → tasdiqlandi (Approved) ← TERMINAL
+Reviewer rejects → qayta_ishlash (Revision) → employee resubmits → tekshiruvda
+System auto: → muddati_otgan (Overdue) when deadline passes
+Admin/Manager: → bekor_qilindi (Cancelled) ← TERMINAL
+```
+
+FSM transitions enforced in `TaskService.transition_status()` via `config.ALLOWED_TRANSITIONS`.
+
+### Task Assignment Flow
+
+`/topshirish` uses a `ConversationHandler` with 6 states: `TASK_TITLE → TASK_DESC → TASK_DEADLINE → TASK_ASSIGNEE → TASK_REVIEWER → TASK_CONFIRM`. Rejection uses a separate `ConversationHandler` with `REJECT_REASON` state.
 
 ### Role System
 
-Three roles defined in code (not enums):
-- `admin` - Can set roles, assign tasks, view all tasks, generate reports
-- `menejer` (manager) - Can assign tasks, view all tasks, generate reports
-- `xodim` (employee) - Can view own tasks, mark tasks complete
+Four roles (constants in `config.py`): `super_admin`, `admin`, `menejer` (manager), `xodim` (employee). Roles stored per-group in `groups.roles.{user_id}`.
 
-Roles are stored per-group in the `groups` collection under `roles.{user_id}` field.
+### Handler Registration Order
 
-### Task Status Values
+Critical: ConversationHandlers first, then CommandHandlers, then pattern-specific CallbackQueryHandlers. No catch-all callback handler — every callback uses a pattern filter.
 
-- `kutilmoqda` (pending)
-- `bajarildi` (completed)
+### Parse Mode
 
-### Command Handlers
+All user-facing messages use `parse_mode="HTML"` consistently. `format_task_card()` returns HTML.
 
-All commands are methods of the `TaskBot` class registered in `main()`:
-- `/boshlash` - Bot initialization and user/group registration
-- `/yordam` - Display help (role-aware)
-- `/rolbelgila @username role` - Set user role (admin only)
-- `/topshirish @username description` - Assign task to user
-- `/vazifalarim` - View user's pending tasks
-- `/bajarildi task_id` - Mark task as complete
-- `/vazifalar` - View all group tasks (admin/manager)
-- `/statistika` - View user statistics
-- `/hisobot` - Group task report (admin/manager)
-- `/rollar` - List all roles in group (admin only)
+### Reminders
 
-### Key Implementation Details
-
-1. **Task IDs**: Generated as `task_{timestamp}` using `int(datetime.now().timestamp())`
-
-2. **Reminder System**: Uses `APScheduler` with `CronTrigger(hour="9-19/2")` to send reminders every 2 hours between 9 AM and 7 PM. Checks `last_reminder` field to avoid spamming (2-hour minimum interval).
-
-3. **Permission Checks**:
-   - Bot-level role check via `get_user_role()`
-   - Telegram admin status check via `bot.get_chat_member()` for admin-only commands
-
-4. **Inline Keyboards**: Task completion uses `InlineKeyboardButton` with callback data format `complete_{task_id}`
-
-5. **User Registration**: Automatic upsert on `/boshlash` command for both users and groups
-
-### Language
-
-The bot interface is in Uzbek (e.g., "kutilmoqda" = pending, "bajarildi" = completed).
+Uses `python-telegram-bot` `JobQueue.run_repeating`. Three tiers: overdue detection (always), 24h warnings (always), general reminders (business hours 9-20 UTC only).

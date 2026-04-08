@@ -1,22 +1,14 @@
 """
-Telegram Task Management Bot - Refactored Version
+Telegram Task Management Bot
 
-Key improvements:
-1. Secure task IDs using MongoDB ObjectId
-2. Protected callbacks with user verification
-3. Batch queries to eliminate N+1 problems
-4. Proper database indexes
-5. Rate limiting
-6. Improved error handling
-7. UTC-based reminder system
-8. Separated service layer
+Workflow:
+  Admin assigns task → Employee works → Employee submits → Reviewer approves/rejects
+  Status flow: jarayonda → tekshiruvda → tasdiqlandi | qayta_ishlash → tekshiruvda
 """
 
-import os
 import asyncio
 import logging
 from datetime import datetime, timedelta
-from typing import Optional
 from traceback import format_exc
 
 from dotenv import load_dotenv
@@ -34,16 +26,23 @@ from telegram.ext import (
 from telegram.error import BadRequest, Forbidden
 from motor.motor_asyncio import AsyncIOMotorClient
 
-# Config and services
 from config import (
+    BOT_TOKEN,
+    MONGO_URI,
+    DB_NAME,
+    SUPER_ADMIN_ID,
     STATUS_IN_PROGRESS,
     STATUS_UNDER_REVIEW,
     STATUS_APPROVED,
     STATUS_REVISION,
     STATUS_OVERDUE,
-    STATUS_PENDING,
-    STATUS_COMPLETED,
     STATUS_CANCELLED,
+    ACTIVE_STATUSES,
+    ROLE_SUPER_ADMIN,
+    ROLE_ADMIN,
+    ROLE_MANAGER,
+    ROLE_EMPLOYEE,
+    ADMIN_ROLES,
     TASK_TITLE,
     TASK_DESC,
     TASK_DEADLINE,
@@ -51,10 +50,6 @@ from config import (
     TASK_REVIEWER,
     TASK_CONFIRM,
     REJECT_REASON,
-    ROLE_SUPER_ADMIN,
-    ROLE_ADMIN,
-    ROLE_MANAGER,
-    ROLE_EMPLOYEE,
     MAX_TASKS_PER_LIST,
     REMINDER_START_HOUR,
     REMINDER_END_HOUR,
@@ -62,9 +57,6 @@ from config import (
     REMINDER_CHECK_INTERVAL_SECONDS,
     ERROR_RATE_LIMIT,
     ERROR_PERMISSION_DENIED,
-    DB_NAME,
-    SUPER_ADMIN_ID,
-    ADMIN_ROLES,
 )
 from services import UserService, GroupService, TaskService
 from utils import (
@@ -72,7 +64,6 @@ from utils import (
     validate_role,
     validate_username,
     validate_task_description,
-    validate_task_id,
     truncate_text,
     format_task_id,
     safe_username,
@@ -80,47 +71,64 @@ from utils import (
 )
 from utils.validators import parse_deadline, format_task_card
 
-# Setup logging
+# Logging
 logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
 # Load environment
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 
-# Database connection
+# Database
 mongo_client = AsyncIOMotorClient(MONGO_URI)
 
 
-class TaskBot:
-    """
-    Main bot class with all command handlers.
-    """
+# ============================================================================
+# STATUS EMOJI MAP
+# ============================================================================
 
+STATUS_EMOJI = {
+    STATUS_IN_PROGRESS: "⏳",
+    STATUS_UNDER_REVIEW: "🔍",
+    STATUS_APPROVED: "✅",
+    STATUS_REVISION: "🔄",
+    STATUS_OVERDUE: "🚨",
+    STATUS_CANCELLED: "❌",
+}
+
+STATUS_LABEL = {
+    STATUS_IN_PROGRESS: "Jarayonda",
+    STATUS_UNDER_REVIEW: "Tekshiruvda",
+    STATUS_APPROVED: "Tasdiqlandi",
+    STATUS_REVISION: "Qayta ishlash",
+    STATUS_OVERDUE: "Muddati o'tgan",
+    STATUS_CANCELLED: "Bekor qilindi",
+}
+
+
+# ============================================================================
+# BOT CLASS
+# ============================================================================
+
+
+class TaskBot:
     def __init__(self):
         self.user_service = UserService(mongo_client, DB_NAME)
         self.group_service = GroupService(mongo_client, DB_NAME)
         self.task_service = TaskService(mongo_client, DB_NAME)
-        self.scheduler_running = False
 
     def is_super_admin(self, user_id: int) -> bool:
-        """Check if user is the Super Admin."""
         return user_id == SUPER_ADMIN_ID
 
     async def has_admin_privileges(self, user_id: int, chat_id: int) -> bool:
-        """Check if user has admin privileges (Admin or Super Admin)."""
         if self.is_super_admin(user_id):
             return True
-
-        user_role = await self.group_service.get_user_role(user_id, chat_id)
-        return user_role in [ROLE_ADMIN, ROLE_MANAGER]
+        role = await self.group_service.get_user_role(user_id, chat_id)
+        return role in [ROLE_ADMIN, ROLE_MANAGER]
 
     async def initialize(self, application):
-        """Initialize database indexes and start services."""
         await self.user_service.ensure_indexes()
         await self.group_service.ensure_indexes()
         await self.task_service.ensure_indexes()
@@ -128,17 +136,33 @@ class TaskBot:
         logger.info("Bot services initialized")
 
     async def shutdown(self):
-        """Cleanup on shutdown."""
         await rate_limiter.stop()
         mongo_client.close()
         logger.info("Bot shutdown complete")
 
-    # ========================================================================
-    # TRACKING & REGISTRATION
-    # ========================================================================
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    async def _get_display(self, user_id: int) -> str:
+        """Get @username or first_name for display."""
+        user = await self.user_service.get_user(user_id)
+        if not user:
+            return f"User_{user_id}"
+        if user.get("username"):
+            return f"@{user['username']}"
+        return safe_name(user.get("first_name"), user.get("last_name"))
+
+    def _status_text(self, status: str) -> str:
+        emoji = STATUS_EMOJI.get(status, "📋")
+        label = STATUS_LABEL.get(status, status)
+        return f"{emoji} {label}"
+
+    # ------------------------------------------------------------------
+    # TRACKING
+    # ------------------------------------------------------------------
 
     async def track_user(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Track user activity on any interaction."""
         user = update.effective_user
         if user and not user.is_bot:
             await self.user_service.update_last_active(user.id)
@@ -148,25 +172,20 @@ class TaskBot:
     # ========================================================================
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /start command."""
         user = update.effective_user
         chat = update.effective_chat
 
-        # Rate limit check
         allowed, retry_after = rate_limiter.check(user.id)
         if not allowed:
-            await update.message.reply_text(
-                f"{ERROR_RATE_LIMIT} {retry_after} soniyadan so'ng urinib ko'ring."
-            )
+            await update.message.reply_text(f"{ERROR_RATE_LIMIT} {retry_after} soniya.")
             return
 
-        # Register user
         await self.user_service.register_or_update_user(
             user.id, user.username, user.first_name, user.last_name
         )
 
         if chat.type == "private":
-            welcome_msg = (
+            await update.message.reply_text(
                 f"👋 Xush kelibsiz {user.first_name}!\n\n"
                 "Bu Vazifalarni Boshqarish Boti.\n\n"
                 "📋 Buyruqlar:\n"
@@ -176,24 +195,16 @@ class TaskBot:
                 "Vazifalarni boshqarishni boshlash uchun meni guruhga qo'shing!"
             )
         else:
-            welcome_msg = (
-                "👋 Vazifalarni Boshqarish Boti faollashtirildi!\n\n"
-                "Adminlar foydalanishi mumkin:\n"
-                "/rolbelgila - Foydalanuvchi rollarini belgilash\n"
-                "/topshirish - Vazifa topshirish\n\n"
-                "Barcha buyruqlar uchun /yordam yozing"
-            )
-
-            # Register group
             await self.group_service.register_group(
                 chat.id, chat.title or "Unknown", chat.type
             )
-
-        await update.message.reply_text(welcome_msg)
-        logger.info(f"User {user.id} started bot in {chat.type}")
+            await update.message.reply_text(
+                "👋 Vazifalarni Boshqarish Boti faollashtirildi!\n\n"
+                "Adminlar: /topshirish - Vazifa topshirish\n"
+                "Barcha buyruqlar uchun /yordam yozing"
+            )
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /yordam command."""
         user_id = update.effective_user.id
         chat_id = update.effective_chat.id
 
@@ -202,40 +213,43 @@ class TaskBot:
             await update.message.reply_text(f"{ERROR_RATE_LIMIT} {retry_after} soniya.")
             return
 
-        user_role = await self.group_service.get_user_role(user_id, chat_id)
+        role = await self.group_service.get_user_role(user_id, chat_id)
 
-        help_text = "📚 *Vazifalarni Boshqarish Boti Buyruqlari*\n\n"
+        lines = [
+            "📚 <b>Buyruqlar</b>\n",
+            "<b>Barcha foydalanuvchilar:</b>",
+            "/start - Botni ishga tushirish",
+            "/yordam - Yordam",
+            "/vazifalarim - Faol vazifalaringiz",
+            "/statistika - Statistika\n",
+        ]
 
-        help_text += "*Barcha foydalanuvchilar:*\n"
-        help_text += "/start - Botni ishga tushirish\n"
-        help_text += "/yordam - Ushbu yordamni ko'rsatish\n"
-        help_text += "/vazifalarim - Sizning vazifalaringizni ko'rish\n"
-        help_text += "/bajarildi - Vazifani bajarilgan deb belgilash\n"
-        help_text += "/statistika - Sizning statistikangiz\n\n"
+        if role in [ROLE_ADMIN, ROLE_MANAGER, ROLE_SUPER_ADMIN]:
+            lines += [
+                "<b>Admin/Menejer:</b>",
+                "/topshirish - Vazifa topshirish",
+                "/vazifalar - Guruhdagi barcha vazifalar",
+                "/hisobot - Vazifalar hisoboti\n",
+            ]
 
-        if user_role in [ROLE_ADMIN, ROLE_MANAGER]:
-            help_text += "*Admin/Menejer:*\n"
-            help_text += "/topshirish - Vazifa topshirish\n"
-            help_text += "/vazifalar - Barcha vazifalarni ko'rish\n"
-            help_text += "/hisobot - Vazifalar hisoboti\n\n"
+        if role in [ROLE_ADMIN, ROLE_SUPER_ADMIN]:
+            lines += [
+                "<b>Admin:</b>",
+                "/rolbelgila @username rol - Rol belgilash",
+                "/rollar - Barcha rollarni ko'rish",
+            ]
 
-        if user_role == ROLE_ADMIN:
-            help_text += "*Faqat Admin:*\n"
-            help_text += "/rolbelgila - Foydalanuvchi rolini belgilash (faqat xodim/menejer)\n"
-            help_text += "/rollar - Barcha rollarni ko'rish\n"
+        lines += [
+            "\n<b>Vazifa jarayoni:</b>",
+            "1. Admin vazifa topshiradi → ⏳ Jarayonda",
+            "2. Xodim bajarib yuboradi → 🔍 Tekshiruvda",
+            "3. Tekshiruvchi tasdiqlaydi → ✅ Tasdiqlandi",
+            "   yoki rad etadi → 🔄 Qayta ishlash",
+        ]
 
-        if user_role == ROLE_SUPER_ADMIN:
-            help_text += "*Super Admin:*\n"
-            help_text += "/rolbelgila - Barcha rollarni belgilash (admin, menejer, xodim)\n"
-            help_text += "/rollar - Barcha rollarni ko'rish\n"
-
-        try:
-            await update.message.reply_text(help_text, parse_mode="Markdown")
-        except BadRequest:
-            await update.message.reply_text(help_text)  # Fallback without markdown
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def set_role(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /rolbelgila command (admin/super admin only)."""
         chat = update.effective_chat
         user_id = update.effective_user.id
 
@@ -248,24 +262,21 @@ class TaskBot:
             await update.message.reply_text("Bu buyruq faqat guruhlarda ishlaydi!")
             return
 
-        # Validate input first
         if len(context.args) < 2:
             await update.message.reply_text(
                 "Foydalanish: /rolbelgila @username rol\n"
-                "Rollar: super_admin, admin, menejer, xodim"
+                "Rollar: admin, menejer, xodim"
             )
             return
 
         username_input = context.args[0]
         role_input = context.args[1]
 
-        # Validate username
         is_valid, error = validate_username(username_input)
         if not is_valid:
             await update.message.reply_text(error)
             return
 
-        # Validate role
         is_valid, error = validate_role(role_input)
         if not is_valid:
             await update.message.reply_text(error)
@@ -274,10 +285,9 @@ class TaskBot:
         username = username_input.lstrip("@")
         role = role_input.lower()
 
-        # Check permissions - Super Admin has full privileges everywhere
-        is_super_admin = (user_id == SUPER_ADMIN_ID)
+        is_sa = self.is_super_admin(user_id)
 
-        if not is_super_admin:
+        if not is_sa:
             user_role = await self.group_service.get_user_role(user_id, chat.id)
             member = await context.bot.get_chat_member(chat.id, user_id)
             is_tg_admin = member.status in ["creator", "administrator"]
@@ -286,142 +296,26 @@ class TaskBot:
                 await update.message.reply_text(ERROR_PERMISSION_DENIED)
                 return
 
-            # Regular Admin can only assign employee and manager roles
             if role in [ROLE_ADMIN, ROLE_SUPER_ADMIN]:
                 await update.message.reply_text(
                     "⛔ Faqat Super Admin admin rolini belgilashi mumkin!"
                 )
                 return
 
-        # Find user by username
-        target_user = await self.user_service.get_user_by_username(username)
-
-        if not target_user:
-            await update.message.reply_text(
-                f"Foydalanuvchi @{username} ma'lumotlar bazasida topilmadi!\n"
-                "U botni /start bilan boshlaganiga ishonch hosil qiling."
-            )
-            return
-
-        # Set role
-        await self.group_service.set_user_role(chat.id, target_user["user_id"], role)
-
-        await update.message.reply_text(
-            f"✅ Rol yangilandi!\n"
-            f"Foydalanuvchi: @{username}\n"
-            f"Rol: {role}"
-        )
-        logger.info(f"User {target_user['user_id']} role set to {role} in group {chat.id}")
-
-    async def assign_task(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /topshirish command."""
-        chat = update.effective_chat
-        user_id = update.effective_user.id
-
-        allowed, retry_after = rate_limiter.check(user_id)
-        if not allowed:
-            await update.message.reply_text(f"{ERROR_RATE_LIMIT} {retry_after} soniya.")
-            return
-
-        if chat.type == "private":
-            await update.message.reply_text("Vazifalar faqat guruhlarda topshirilishi mumkin!")
-            return
-
-        # Check permissions - Super Admin has full privileges
-        if not self.is_super_admin(user_id):
-            user_role = await self.group_service.get_user_role(user_id, chat.id)
-            if user_role not in [ROLE_ADMIN, ROLE_MANAGER]:
-                await update.message.reply_text(ERROR_PERMISSION_DENIED)
-                return
-
-        # Validate input
-        if len(context.args) < 2:
-            await update.message.reply_text(
-                "Foydalanish: /topshirish @username Vazifa tavsifi\n"
-                "Misol: /topshirish @ali Oylik hisobotni tayyorlash"
-            )
-            return
-
-        username_input = context.args[0]
-        description = " ".join(context.args[1:])
-
-        # Validate username
-        is_valid, error = validate_username(username_input)
-        if not is_valid:
-            await update.message.reply_text(error)
-            return
-
-        # Validate description
-        is_valid, error = validate_task_description(description)
-        if not is_valid:
-            await update.message.reply_text(error)
-            return
-
-        username = username_input.lstrip("@")
-
-        # Find assignee
-        assignee = await self.user_service.get_user_by_username(username)
-
-        if not assignee:
+        target = await self.user_service.get_user_by_username(username)
+        if not target:
             await update.message.reply_text(
                 f"Foydalanuvchi @{username} topilmadi!\n"
                 "U botni /start bilan boshlaganiga ishonch hosil qiling."
             )
             return
 
-        # Create task
-        task_id = await self.task_service.create_task(
-            chat_id=chat.id,
-            assigned_by=user_id,
-            assigned_to=assignee["user_id"],
-            description=description
-        )
-
-        # Get task details
-        task = await self.task_service.get_task(task_id)
-
-        # Create inline keyboard (task-specific button)
-        keyboard = [
-            [InlineKeyboardButton("✅ Bajarildi", callback_data=f"complete_{task_id}")]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-
-        # Send confirmation in group
+        await self.group_service.set_user_role(chat.id, target["user_id"], role)
         await update.message.reply_text(
-            f"📋 *Vazifa Topshirildi*\n\n"
-            f"Kimga: {safe_username(assignee.get('username'))}\n"
-            f"Vazifa: {truncate_text(description, 200)}\n"
-            f"Holat: Kutilmoqda\n"
-            f"ID: `{format_task_id(task_id)}`\n\n"
-            f"Xodim bajarib bo'lguncha eslatmalar oladi.",
-            parse_mode="Markdown",
-            reply_markup=reply_markup
+            f"✅ Rol yangilandi!\nFoydalanuvchi: @{username}\nRol: {role}"
         )
-
-        # Try to send DM to assignee
-        try:
-            await context.bot.send_message(
-                chat_id=assignee["user_id"],
-                text=(
-                    f"📋 *Yangi Vazifa Topshirildi*\n\n"
-                    f"Guruh: {chat.title}\n"
-                    f"Vazifa: {truncate_text(description, 300)}\n"
-                    f"ID: `{format_task_id(task_id)}`\n\n"
-                    f"Vazifani tezroq bajaring! 👨‍💻"
-                ),
-                parse_mode="Markdown",
-                reply_markup=reply_markup
-            )
-            logger.info(f"DM sent to assignee {assignee['user_id']}")
-        except Forbidden:
-            logger.warning(f"Cannot send DM to user {assignee['user_id']} (bot not started)")
-        except Exception as e:
-            logger.error(f"Error sending DM: {e}")
-
-        logger.info(f"Task {task_id} created by {user_id} for {assignee['user_id']}")
 
     async def my_tasks(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /vazifalarim command."""
         user_id = update.effective_user.id
 
         allowed, retry_after = rate_limiter.check(user_id)
@@ -429,102 +323,36 @@ class TaskBot:
             await update.message.reply_text(f"{ERROR_RATE_LIMIT} {retry_after} soniya.")
             return
 
-        tasks = await self.task_service.get_user_pending_tasks(user_id)
-
+        tasks = await self.task_service.get_user_active_tasks(user_id)
         if not tasks:
-            await update.message.reply_text("✅ Sizda kutilayotgan vazifalar yo'q!")
+            await update.message.reply_text("✅ Sizda faol vazifalar yo'q!")
             return
 
-        # Batch fetch all groups and assigners
-        chat_ids = list(set(t["chat_id"] for t in tasks))
-        assigner_ids = list(set(t["assigned_by"] for t in tasks))
+        assigners = await self.user_service.get_users_by_ids(
+            list({t["assigned_by"] for t in tasks})
+        )
 
-        groups = {}
-        for chat_id in chat_ids:
-            group = await self.group_service.get_group(chat_id)
-            if group:
-                groups[chat_id] = group
-
-        assigners = await self.user_service.get_users_by_ids(assigner_ids)
-
-        # Build message
-        message = "📋 *Sizning Kutilayotgan Vazifalaringiz:*\n\n"
-
+        lines = ["📋 <b>Sizning Faol Vazifalaringiz:</b>\n"]
         for i, task in enumerate(tasks[:MAX_TASKS_PER_LIST], 1):
-            group_name = groups.get(task["chat_id"], {}).get("title", "Noma'lum Guruh")
-            assigner_name = assigners.get(task["assigned_by"], {})
-            assigner_display = safe_username(assigner_name.get("username"))
+            assigner = assigners.get(task["assigned_by"], {})
+            status = self._status_text(task["status"])
+            deadline = task.get("deadline")
+            deadline_str = deadline.strftime("%d.%m.%Y %H:%M") if deadline else "—"
 
-            age = datetime.now() - task["created_at"]
-            age_str = f"{age.days} kun"
-
-            message += (
-                f"{i}. *{truncate_text(task['description'], 50)}*\n"
-                f"   Guruh: {group_name}\n"
-                f"   Topshiruvchi: {assigner_display}\n"
-                f"   Vaqt: {age_str}\n"
-                f"   ID: `{format_task_id(task['task_id'])}`\n\n"
+            lines.append(
+                f"{i}. <b>{truncate_text(task.get('title', task['description']), 50)}</b>\n"
+                f"   Holat: {status}\n"
+                f"   Muddat: {deadline_str}\n"
+                f"   Topshiruvchi: {safe_username(assigner.get('username'))}\n"
+                f"   ID: <code>{task['task_id'][:8]}</code>\n"
             )
 
         if len(tasks) > MAX_TASKS_PER_LIST:
-            message += f"\n... va yana {len(tasks) - MAX_TASKS_PER_LIST} ta vazifa"
+            lines.append(f"\n... va yana {len(tasks) - MAX_TASKS_PER_LIST} ta vazifa")
 
-        await update.message.reply_text(message, parse_mode="Markdown")
-
-    async def complete_task(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /bajarildi command."""
-        user_id = update.effective_user.id
-
-        allowed, retry_after = rate_limiter.check(user_id)
-        if not allowed:
-            await update.message.reply_text(f"{ERROR_RATE_LIMIT} {retry_after} soniya.")
-            return
-
-        if len(context.args) < 1:
-            await update.message.reply_text(
-                "Foydalanish: /bajarildi task_id\n\n"
-                "Vazifa ID larini /vazifalarim buyrug'i orqali topishingiz mumkin."
-            )
-            return
-
-        task_id = context.args[0]
-
-        # Validate task ID format
-        is_valid, error = validate_task_id(task_id)
-        if not is_valid:
-            await update.message.reply_text(error)
-            return
-
-        # Complete task
-        success, message, task = await self.task_service.complete_task(task_id, user_id)
-
-        if success:
-            await update.message.reply_text(
-                f"✅ Vazifa bajarilgan deb belgilandi!\n\n"
-                f"Vazifa: {truncate_text(task['description'], 200)}\n"
-                f"Bajarildi: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-            )
-
-            # Notify group
-            try:
-                await context.bot.send_message(
-                    chat_id=task["chat_id"],
-                    text=(
-                        f"✅ *Vazifa Bajarildi!*\n\n"
-                        f"Vazifa: {truncate_text(task['description'], 200)}\n"
-                        f"Bajarildi: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-                    ),
-                    parse_mode="Markdown"
-                )
-            except Exception as e:
-                logger.error(f"Error notifying group: {e}")
-
-            logger.info(f"Task {task_id} completed by {user_id}")
-        else:
-            await update.message.reply_text(message)
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def view_all_tasks(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /vazifalar command (admin/manager only)."""
         chat = update.effective_chat
         user_id = update.effective_user.id
 
@@ -537,46 +365,34 @@ class TaskBot:
             await update.message.reply_text("Bu buyruq faqat guruhlarda ishlaydi!")
             return
 
-        # Check permissions - Super Admin has full privileges
-        if not self.is_super_admin(user_id):
-            user_role = await self.group_service.get_user_role(user_id, chat.id)
-            if user_role not in [ROLE_ADMIN, ROLE_MANAGER]:
-                await update.message.reply_text(ERROR_PERMISSION_DENIED)
-                return
-
-        tasks = await self.task_service.get_group_pending_tasks(chat.id)
-
-        if not tasks:
-            await update.message.reply_text("✅ Bu guruhda kutilayotgan vazifalar yo'q!")
+        if not await self.has_admin_privileges(user_id, chat.id):
+            await update.message.reply_text(ERROR_PERMISSION_DENIED)
             return
 
-        # Batch fetch assignees
-        assignee_ids = list(set(t["assigned_to"] for t in tasks))
-        assignees = await self.user_service.get_users_by_ids(assignee_ids)
+        tasks = await self.task_service.get_group_active_tasks(chat.id)
+        if not tasks:
+            await update.message.reply_text("✅ Bu guruhda faol vazifalar yo'q!")
+            return
 
-        message = f"📋 *{chat.title} dagi Kutilayotgan Vazifalar:*\n\n"
+        assignees = await self.user_service.get_users_by_ids(
+            list({t["assigned_to"] for t in tasks})
+        )
 
+        lines = [f"📋 <b>{chat.title} — Faol Vazifalar:</b>\n"]
         for i, task in enumerate(tasks[:MAX_TASKS_PER_LIST], 1):
             assignee = assignees.get(task["assigned_to"], {})
-            assignee_display = safe_username(assignee.get("username"))
+            status = self._status_text(task["status"])
 
-            age = datetime.now() - task["created_at"]
-            age_str = f"{age.days} kun, {age.seconds // 3600} soat"
-
-            message += (
-                f"{i}. {truncate_text(task['description'], 50)}\n"
-                f"   Topshirilgan: {assignee_display}\n"
-                f"   Vaqt: {age_str}\n"
-                f"   ID: `{format_task_id(task['task_id'])}`\n\n"
+            lines.append(
+                f"{i}. {truncate_text(task.get('title', task['description']), 50)}\n"
+                f"   Ijrochi: {safe_username(assignee.get('username'))}\n"
+                f"   Holat: {status}\n"
+                f"   ID: <code>{task['task_id'][:8]}</code>\n"
             )
 
-        if len(tasks) > MAX_TASKS_PER_LIST:
-            message += f"\n... va yana {len(tasks) - MAX_TASKS_PER_LIST} ta vazifa"
-
-        await update.message.reply_text(message, parse_mode="Markdown")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /statistika command."""
         user_id = update.effective_user.id
 
         allowed, retry_after = rate_limiter.check(user_id)
@@ -584,22 +400,19 @@ class TaskBot:
             await update.message.reply_text(f"{ERROR_RATE_LIMIT} {retry_after} soniya.")
             return
 
-        stats = await self.task_service.get_user_stats(user_id)
-
-        message = (
-            f"📊 *Sizning Statistikangiz*\n\n"
-            f"Jami Vazifalar: {stats['total']}\n"
-            f"✅ Bajarilgan: {stats['completed']}\n"
-            f"⏳ Kutilmoqda: {stats['pending']}\n"
-            f"❌ Bekor qilingan: {stats['cancelled']}\n"
-            f"📈 Bajarilish Darajasi: {stats['completion_rate']:.1f}%\n"
-            f"⏱ O'rtacha Bajarilish Vaqti: {stats['avg_time_hours']:.1f} soat"
+        s = await self.task_service.get_user_stats(user_id)
+        await update.message.reply_text(
+            f"📊 <b>Sizning Statistikangiz</b>\n\n"
+            f"Jami: {s['total']}\n"
+            f"✅ Tasdiqlangan: {s['approved']}\n"
+            f"⏳ Faol: {s['active']}\n"
+            f"🚨 Muddati o'tgan: {s['overdue']}\n"
+            f"❌ Bekor qilingan: {s['cancelled']}\n"
+            f"📈 Bajarilish: {s['completion_rate']:.1f}%",
+            parse_mode="HTML",
         )
-
-        await update.message.reply_text(message, parse_mode="Markdown")
 
     async def report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /hisobot command (admin/manager only)."""
         chat = update.effective_chat
         user_id = update.effective_user.id
 
@@ -612,48 +425,37 @@ class TaskBot:
             await update.message.reply_text("Bu buyruq faqat guruhlarda ishlaydi!")
             return
 
-        # Check permissions - Super Admin has full privileges
-        if not self.is_super_admin(user_id):
-            user_role = await self.group_service.get_user_role(user_id, chat.id)
-            if user_role not in [ROLE_ADMIN, ROLE_MANAGER]:
-                await update.message.reply_text(ERROR_PERMISSION_DENIED)
-                return
+        if not await self.has_admin_privileges(user_id, chat.id):
+            await update.message.reply_text(ERROR_PERMISSION_DENIED)
+            return
 
-        stats = await self.task_service.get_group_stats(chat.id)
-
-        # Batch fetch employees
-        employee_ids = list(stats["employee_stats"].keys())
+        s = await self.task_service.get_group_stats(chat.id)
         employees = await self.user_service.get_users_by_ids(
-            [int(eid) for eid in employee_ids]
+            [int(eid) for eid in s["employee_stats"].keys()]
         )
 
-        message = f"📊 *{chat.title} uchun Vazifalar Hisoboti*\n\n"
-        message += f"Jami Vazifalar: {stats['total']}\n"
-        message += f"✅ Bajarilgan: {stats['completed']}\n"
-        message += f"⏳ Kutilmoqda: {stats['pending']}\n"
-        message += f"❌ Bekor qilingan: {stats['cancelled']}\n"
-        message += f"📈 Bajarilish Darajasi: {stats['completion_rate']:.1f}%\n\n"
+        lines = [
+            f"📊 <b>{chat.title} — Hisobot</b>\n",
+            f"Jami: {s['total']}",
+            f"✅ Tasdiqlangan: {s['approved']}",
+            f"⏳ Faol: {s['active']}",
+            f"❌ Bekor qilingan: {s['cancelled']}",
+            f"📈 Bajarilish: {s['completion_rate']:.1f}%\n",
+            "<b>Xodimlar:</b>",
+        ]
 
-        message += "*Xodimlar Ko'rsatkichlari:*\n"
-        for emp_id, emp_stats in stats["employee_stats"].items():
-            employee = employees.get(int(emp_id), {})
-            emp_name = safe_username(employee.get("username"))
-            rate = (
-                emp_stats["completed"] / emp_stats["total"] * 100
-                if emp_stats["total"] > 0 else 0
-            )
-            message += (
-                f"\n{emp_name}:\n"
-                f"  Jami: {emp_stats['total']} | "
-                f"✅ {emp_stats['completed']} | "
-                f"⏳ {emp_stats['pending']} | "
-                f"📈 {rate:.1f}%\n"
+        for eid, es in s["employee_stats"].items():
+            emp = employees.get(int(eid), {})
+            name = safe_username(emp.get("username"))
+            rate = (es["approved"] / es["total"] * 100) if es["total"] > 0 else 0
+            lines.append(
+                f"\n{name}:\n"
+                f"  Jami: {es['total']} | ✅ {es['approved']} | ⏳ {es['active']} | 📈 {rate:.0f}%"
             )
 
-        await update.message.reply_text(message, parse_mode="Markdown")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def list_roles(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /rollar command (admin/super admin only)."""
         chat = update.effective_chat
         user_id = update.effective_user.id
 
@@ -666,113 +468,33 @@ class TaskBot:
             await update.message.reply_text("Bu buyruq faqat guruhlarda ishlaydi!")
             return
 
-        # Check permissions - Super Admin can always view roles
         if not self.is_super_admin(user_id):
-            user_role = await self.group_service.get_user_role(user_id, chat.id)
-            if user_role != ROLE_ADMIN:
+            role = await self.group_service.get_user_role(user_id, chat.id)
+            if role != ROLE_ADMIN:
                 await update.message.reply_text(ERROR_PERMISSION_DENIED)
                 return
 
         roles = await self.group_service.get_all_roles(chat.id)
-
         if not roles:
             await update.message.reply_text("Bu guruhda hech kim rol belgilanmagan!")
             return
 
-        # Batch fetch users
-        user_ids = [int(uid) for uid in roles.keys()]
-        users = await self.user_service.get_users_by_ids(user_ids)
-
-        message = f"👥 *{chat.title} dagi Rollar:*\n\n"
-
-        for user_id_str, role in roles.items():
-            user = users.get(int(user_id_str))
+        users = await self.user_service.get_users_by_ids([int(uid) for uid in roles.keys()])
+        lines = [f"👥 <b>{chat.title} — Rollar:</b>\n"]
+        for uid_str, role in roles.items():
+            user = users.get(int(uid_str))
             if user:
-                username = safe_username(user.get("username"))
-                # Display Super Admin with special icon
-                role_display = f"👑 {role}" if role == ROLE_SUPER_ADMIN else role
-                message += f"{username}: *{role_display}*\n"
+                name = safe_username(user.get("username"))
+                icon = "👑 " if role == ROLE_SUPER_ADMIN else ""
+                lines.append(f"{name}: <b>{icon}{role}</b>")
 
-        await update.message.reply_text(message, parse_mode="Markdown")
-
-    # ========================================================================
-    # CALLBACK HANDLERS
-    # ========================================================================
-
-    async def callback_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle inline keyboard callbacks."""
-        query = update.callback_query
-        await query.answer()
-
-        user_id = query.from_user.id
-
-        # Rate limit check for callbacks (more lenient)
-        # (Skipping rate limit for better UX on buttons)
-
-        callback_data = query.data
-
-        if callback_data == "complete_task":
-            await query.edit_message_text(
-                "Vazifani bajarish uchun:\n"
-                "/bajarildi task_id\n\n"
-                "Vazifa ID larini /vazifalarim da topishingiz mumkin"
-            )
-            return
-
-        if callback_data.startswith("complete_"):
-            task_id = callback_data.replace("complete_", "")
-
-            # Validate task ID format
-            is_valid, error = validate_task_id(task_id)
-            if not is_valid:
-                await query.edit_message_text(f"Xato: {error}")
-                return
-
-            # Complete task with user verification
-            success, message, task = await self.task_service.complete_task(
-                task_id, user_id
-            )
-
-            if success:
-                # Disable the button by editing message
-                new_markup = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✅ Bajarildi", callback_data="already_completed")]
-                ])
-
-                await query.edit_message_text(
-                    f"✅ Vazifa bajarilgan deb belgilandi!\n\n"
-                    f"Vazifa: {truncate_text(task['description'], 200)}\n"
-                    f"Bajarildi: {datetime.now().strftime('%d.%m.%Y %H:%M')}",
-                    reply_markup=new_markup
-                )
-
-                # Notify group
-                try:
-                    await context.bot.send_message(
-                        chat_id=task["chat_id"],
-                        text=(
-                            f"✅ *Vazifa Bajarildi!*\n\n"
-                            f"Vazifa: {truncate_text(task['description'], 200)}\n"
-                            f"Bajarildi: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-                        ),
-                        parse_mode="Markdown"
-                    )
-                except Exception as e:
-                    logger.error(f"Error notifying group: {e}")
-
-                logger.info(f"Task {task_id} completed via callback by {user_id}")
-            else:
-                await query.edit_message_text(message)
-
-        elif callback_data == "already_completed":
-            await query.answer("Bu vazifa allaqachon bajarilgan.", show_alert=True)
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     # ========================================================================
-    # MULTI-STEP /topshirish CONVERSATION HANDLERS
+    # MULTI-STEP TASK ASSIGNMENT  (/topshirish)
     # ========================================================================
 
     async def assign_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Start the multi-step task assignment conversation."""
         chat = update.effective_chat
         user_id = update.effective_user.id
 
@@ -780,26 +502,20 @@ class TaskBot:
             await update.message.reply_text("Vazifalar faqat guruhlarda topshirilishi mumkin!")
             return ConversationHandler.END
 
-        # Check permissions - Super Admin has full privileges
-        if not self.is_super_admin(user_id):
-            user_role = await self.group_service.get_user_role(user_id, chat.id)
-            if user_role not in [ROLE_ADMIN, ROLE_MANAGER]:
-                await update.message.reply_text(ERROR_PERMISSION_DENIED)
-                return ConversationHandler.END
+        if not await self.has_admin_privileges(user_id, chat.id):
+            await update.message.reply_text(ERROR_PERMISSION_DENIED)
+            return ConversationHandler.END
 
-        # Store chat_id for later use
         context.user_data["assign_chat_id"] = chat.id
         context.user_data["assign_user_id"] = user_id
 
         await update.message.reply_text(
-            "📋 *Yangi vazifa yaratish*\n\n"
-            "Vazifa sarlavhasini kiriting:",
-            parse_mode="Markdown"
+            "📋 <b>Yangi vazifa yaratish</b>\n\nVazifa sarlavhasini kiriting:",
+            parse_mode="HTML",
         )
         return TASK_TITLE
 
     async def assign_title(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task title input."""
         title = update.message.text.strip()
         if not title:
             await update.message.reply_text("❌ Sarlavha bo'sh bo'lmasligi kerak. Qayta kiriting:")
@@ -810,247 +526,339 @@ class TaskBot:
         return TASK_DESC
 
     async def assign_description(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task description input."""
-        description = update.message.text.strip()
-        if not description:
+        desc = update.message.text.strip()
+        if not desc:
             await update.message.reply_text("❌ Tavsif bo'sh bo'lmasligi kerak. Qayta kiriting:")
             return TASK_DESC
 
-        context.user_data["assign_description"] = description
+        is_valid, error = validate_task_description(desc)
+        if not is_valid:
+            await update.message.reply_text(f"❌ {error}")
+            return TASK_DESC
+
+        context.user_data["assign_description"] = desc
         await update.message.reply_text(
             "✅ Tavsif qabul qilindi.\n\n"
-            "Muddatni kiriting (DD.MM.YYYY yoki DD.MM.YYYY HH:MM formatida):\n"
+            "Muddatni kiriting (DD.MM.YYYY yoki DD.MM.YYYY HH:MM):\n"
             "Misol: 15.04.2026 yoki 15.04.2026 18:00"
         )
         return TASK_DEADLINE
 
     async def assign_deadline(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task deadline input."""
-        deadline_text = update.message.text.strip()
-        deadline = parse_deadline(deadline_text)
-
+        deadline = parse_deadline(update.message.text.strip())
         if deadline is None:
             await update.message.reply_text(
-                "❌ Noto'g'ri format! Iltimos, quyidagi formatlardan foydalaning:\n"
-                "• DD.MM.YYYY\n"
-                "• DD.MM.YYYY HH:MM\n\n"
+                "❌ Noto'g'ri format!\n"
+                "DD.MM.YYYY yoki DD.MM.YYYY HH:MM formatida kiriting.\n"
                 "Misol: 15.04.2026 yoki 15.04.2026 18:00"
             )
+            return TASK_DEADLINE
+
+        if deadline < datetime.now():
+            await update.message.reply_text("❌ Muddat o'tmishda bo'lishi mumkin emas! Qayta kiriting:")
             return TASK_DEADLINE
 
         context.user_data["assign_deadline"] = deadline
         chat_id = context.user_data["assign_chat_id"]
 
-        # Get group members from Telegram API
-        try:
-            # Fetch administrators and members with roles
-            members = await self.group_service.get_group_members(chat_id)
-
-            # Build inline keyboard with group members
-            keyboard = []
-            for member in members:
-                user_id = member.get("user_id")
-                name = member.get("display_name", "Noma'lum")
-                keyboard.append([InlineKeyboardButton(name, callback_data=f"assignee_{user_id}")])
-
-            if not keyboard:
-                await update.message.reply_text(
-                    "❌ Guruhda a'zolar topilmadi. Iltimos, /rollar buyrug'i bilan rollarni tekshiring."
-                )
-                return ConversationHandler.END
-
-            reply_markup = InlineKeyboardMarkup(keyboard)
+        members = await self.group_service.get_group_members(chat_id)
+        if not members:
             await update.message.reply_text(
-                "✅ Muddat qabul qilindi.\n\n"
-                "Kimga vazifa topshirasiz?",
-                reply_markup=reply_markup
-            )
-            return TASK_ASSIGNEE
-
-        except Exception as e:
-            logger.error(f"Error fetching group members: {e}")
-            await update.message.reply_text(
-                f"❌ A'zolarni olishda xatolik yuz berdi: {e}"
+                "❌ Guruhda a'zolar topilmadi. Avval /rolbelgila bilan rol belgilang."
             )
             return ConversationHandler.END
+
+        keyboard = [
+            [InlineKeyboardButton(m["display_name"], callback_data=f"assignee_{m['user_id']}")]
+            for m in members
+        ]
+        await update.message.reply_text(
+            "✅ Muddat qabul qilindi.\n\nKimga vazifa topshirasiz?",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return TASK_ASSIGNEE
 
     async def assign_assignee(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle assignee selection."""
         query = update.callback_query
         await query.answer()
 
-        callback_data = query.data
-        if not callback_data.startswith("assignee_"):
+        if not query.data.startswith("assignee_"):
             await query.edit_message_text("❌ Noto'g'ri tanlov.")
             return ConversationHandler.END
 
-        assignee_id = int(callback_data.replace("assignee_", ""))
+        assignee_id = int(query.data.replace("assignee_", ""))
         context.user_data["assign_assignee_id"] = assignee_id
-
         chat_id = context.user_data["assign_chat_id"]
+        assigner_id = context.user_data["assign_user_id"]
 
-        # Get group members for reviewer selection
-        try:
-            members = await self.group_service.get_group_members(chat_id)
-            user_id = context.user_data["assign_user_id"]
+        members = await self.group_service.get_group_members(chat_id)
 
-            # Build keyboard with "Men" (Me) option pre-selected as default
-            keyboard = []
-            # Add "Men" option first
-            keyboard.append([InlineKeyboardButton("👤 Men", callback_data=f"reviewer_{user_id}")])
-            keyboard.append([InlineKeyboardButton("---", callback_data="separator")])
-
-            for member in members:
-                member_id = member.get("user_id")
-                name = member.get("display_name", "Noma'lum")
-                keyboard.append([InlineKeyboardButton(name, callback_data=f"reviewer_{member_id}")])
-
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await query.edit_message_text(
-                "✅ Ijrochi tanlandi.\n\n"
-                "Kim tekshiradi?",
-                reply_markup=reply_markup
-            )
-            return TASK_REVIEWER
-
-        except Exception as e:
-            logger.error(f"Error fetching group members: {e}")
-            await query.edit_message_text(f"❌ Xatolik: {e}")
-            return ConversationHandler.END
-
-    async def assign_reviewer(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle reviewer selection."""
-        query = update.callback_query
-        await query.answer()
-
-        callback_data = query.data
-        if callback_data == "separator":
-            return TASK_REVIEWER
-
-        if not callback_data.startswith("reviewer_"):
-            await query.edit_message_text("❌ Noto'g'ri tanlov.")
-            return ConversationHandler.END
-
-        reviewer_id = int(callback_data.replace("reviewer_", ""))
-        context.user_data["assign_reviewer_id"] = reviewer_id
-
-        # Build task preview
-        title = context.user_data.get("assign_title", "")
-        description = context.user_data.get("assign_description", "")
-        deadline = context.user_data.get("assign_deadline")
-        assignee_id = context.user_data.get("assign_assignee_id")
-
-        # Get assignee name
-        assignee_user = await self.user_service.get_user(assignee_id)
-        assignee_name = assignee_user.get("username") or assignee_user.get("first_name", "Noma'lum")
-
-        # Create preview task dict
-        preview_task = {
-            "task_id": "PREVIEW",
-            "title": title,
-            "description": description,
-            "deadline": deadline,
-            "status": STATUS_IN_PROGRESS,
-            "assigned_to": assignee_id,
-            "reviewer_id": reviewer_id,
-            "chat_id": context.user_data.get("assign_chat_id"),
-        }
-
-        # Build keyboard with Confirm/Cancel buttons
         keyboard = [
-            [InlineKeyboardButton("✅ Tasdiqlash", callback_data="confirm_assign")],
-            [InlineKeyboardButton("❌ Bekor qilish", callback_data="cancel_assign")]
+            [InlineKeyboardButton("👤 Men (o'zim)", callback_data=f"reviewer_{assigner_id}")]
         ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        for m in members:
+            if m["user_id"] != assigner_id:
+                keyboard.append(
+                    [InlineKeyboardButton(m["display_name"], callback_data=f"reviewer_{m['user_id']}")]
+                )
 
         await query.edit_message_text(
-            f"📋 *Vazifa Ko'rib Chiqish*\n\n{format_task_card(preview_task, f'@{assignee_name}')}",
-            parse_mode="HTML",
-            reply_markup=reply_markup
+            "✅ Ijrochi tanlandi.\n\nKim tekshiradi?",
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
+        return TASK_REVIEWER
+
+    async def assign_reviewer(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        await query.answer()
+
+        if not query.data.startswith("reviewer_"):
+            return TASK_REVIEWER
+
+        reviewer_id = int(query.data.replace("reviewer_", ""))
+        context.user_data["assign_reviewer_id"] = reviewer_id
+
+        # Build preview
+        title = context.user_data["assign_title"]
+        desc = context.user_data["assign_description"]
+        deadline = context.user_data["assign_deadline"]
+        assignee_id = context.user_data["assign_assignee_id"]
+
+        assignee_name = await self._get_display(assignee_id)
+        reviewer_name = await self._get_display(reviewer_id)
+
+        preview = (
+            f"📋 <b>Vazifa — Tasdiqlash</b>\n\n"
+            f"<b>Sarlavha:</b> {title}\n"
+            f"<b>Tavsif:</b> {truncate_text(desc, 200)}\n"
+            f"<b>Muddat:</b> {deadline.strftime('%d.%m.%Y %H:%M')}\n"
+            f"<b>Ijrochi:</b> {assignee_name}\n"
+            f"<b>Tekshiruvchi:</b> {reviewer_name}"
+        )
+
+        keyboard = [
+            [InlineKeyboardButton("✅ Tasdiqlash", callback_data="confirm_assign")],
+            [InlineKeyboardButton("❌ Bekor qilish", callback_data="cancel_assign")],
+        ]
+        await query.edit_message_text(preview, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
         return TASK_CONFIRM
 
     async def assign_confirm(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task confirmation."""
         query = update.callback_query
         await query.answer()
 
-        callback_data = query.data
-
-        if callback_data == "cancel_assign":
+        if query.data == "cancel_assign":
             await query.edit_message_text("❌ Vazifa bekor qilindi.")
             context.user_data.clear()
             return ConversationHandler.END
 
-        if callback_data == "confirm_assign":
-            # Extract task data
-            title = context.user_data.get("assign_title")
-            description = context.user_data.get("assign_description")
-            deadline = context.user_data.get("assign_deadline")
-            assignee_id = context.user_data.get("assign_assignee_id")
-            reviewer_id = context.user_data.get("assign_reviewer_id")
-            assigned_by = context.user_data.get("assign_user_id")
-            chat_id = context.user_data.get("assign_chat_id")
-
-            # Create task
-            task_id = await self.task_service.create_task(
-                title=title,
-                description=description,
-                deadline=deadline,
-                assigned_to=assignee_id,
-                assigned_by=assigned_by,
-                reviewer_id=reviewer_id,
-                chat_id=chat_id
-            )
-
-            # Get task details
-            task = await self.task_service.get_task(task_id)
-            assignee_user = await self.user_service.get_user(assignee_id)
-            assignee_name = assignee_user.get("username") or assignee_user.get("first_name", "Noma'lum")
-
-            # Build keyboard for assignee
-            keyboard = [
-                [InlineKeyboardButton("✅ Bajarildi", callback_data=f"task_done_{task_id}")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-
-            # Send confirmation in group
-            await query.edit_message_text(
-                f"✅ Vazifa muvaffaqiyatli yaratildi!\n\n"
-                f"Vazifa ID: {task_id[:8]}\n"
-                f"Ijrochi: @{assignee_name}\n"
-                f"Holat: Jarayonda",
-                parse_mode="HTML"
-            )
-
-            # Notify assignee via private message
-            try:
-                await context.bot.send_message(
-                    chat_id=assignee_id,
-                    text=format_task_card(task, f"@{assignee_name}"),
-                    parse_mode="HTML",
-                    reply_markup=reply_markup
-                )
-                logger.info(f"Task notification sent to assignee {assignee_id}")
-            except Forbidden:
-                logger.warning(f"Cannot send DM to assignee {assignee_id} (bot not started)")
-            except Exception as e:
-                logger.error(f"Error sending DM to assignee: {e}")
-
-            # Clear context
-            context.user_data.clear()
+        if query.data != "confirm_assign":
             return ConversationHandler.END
 
+        # Create task
+        d = context.user_data
+        task_id = await self.task_service.create_task(
+            title=d["assign_title"],
+            description=d["assign_description"],
+            deadline=d["assign_deadline"],
+            assigned_to=d["assign_assignee_id"],
+            assigned_by=d["assign_user_id"],
+            reviewer_id=d["assign_reviewer_id"],
+            chat_id=d["assign_chat_id"],
+        )
+
+        task = await self.task_service.get_task(task_id)
+        assignee_name = await self._get_display(d["assign_assignee_id"])
+
+        # Confirm in group
+        await query.edit_message_text(
+            f"✅ <b>Vazifa yaratildi!</b>\n\n"
+            f"<b>Sarlavha:</b> {d['assign_title']}\n"
+            f"<b>Ijrochi:</b> {assignee_name}\n"
+            f"<b>Muddat:</b> {d['assign_deadline'].strftime('%d.%m.%Y %H:%M')}\n"
+            f"<b>Holat:</b> ⏳ Jarayonda\n"
+            f"<b>ID:</b> <code>{task_id[:8]}</code>",
+            parse_mode="HTML",
+        )
+
+        # Notify assignee via DM
+        keyboard = [
+            [InlineKeyboardButton("✅ Bajarildi — yuborish", callback_data=f"task_done_{task_id}")]
+        ]
+        try:
+            await context.bot.send_message(
+                chat_id=d["assign_assignee_id"],
+                text=format_task_card(task, assignee_name),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        except Forbidden:
+            logger.warning(f"Cannot DM assignee {d['assign_assignee_id']}")
+        except Exception as e:
+            logger.error(f"Error sending DM: {e}")
+
+        context.user_data.clear()
         return ConversationHandler.END
 
     async def cancel_assign(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Cancel the task assignment conversation."""
         await update.message.reply_text("❌ Vazifa bekor qilindi.")
         context.user_data.clear()
         return ConversationHandler.END
 
+    # ========================================================================
+    # TASK WORKFLOW CALLBACKS
+    # ========================================================================
+
+    async def cb_task_done(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Employee submits task for review: jarayonda → tekshiruvda"""
+        query = update.callback_query
+        user_id = query.from_user.id
+        task_id = query.data.replace("task_done_", "")
+
+        task = await self.task_service.get_task(task_id)
+        if not task:
+            await query.answer("Vazifa topilmadi.", show_alert=True)
+            return
+
+        if task["assigned_to"] != user_id:
+            await query.answer("Bu sizning vazifangiz emas!", show_alert=True)
+            return
+
+        if task["status"] not in (STATUS_IN_PROGRESS, STATUS_REVISION, STATUS_OVERDUE):
+            await query.answer(
+                f"Vazifa hozirda '{STATUS_LABEL.get(task['status'], task['status'])}' holatida. "
+                "Faqat jarayondagi vazifani yuborish mumkin.",
+                show_alert=True,
+            )
+            return
+
+        try:
+            # If overdue or revision, it's still allowed → tekshiruvda
+            updated = await self.task_service.transition_status(task_id, STATUS_UNDER_REVIEW)
+        except ValueError as e:
+            await query.answer(str(e), show_alert=True)
+            return
+
+        reviewer_name = await self._get_display(task["reviewer_id"])
+
+        await query.answer("✅ Tekshiruvga yuborildi!")
+        await query.edit_message_text(
+            f"✅ Vazifa tekshiruvga yuborildi!\n\nTekshiruvchi: {reviewer_name}"
+        )
+
+        # Notify reviewer with approve/reject buttons
+        keyboard = [
+            [InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"task_approve_{task_id}")],
+            [InlineKeyboardButton("❌ Rad etish", callback_data=f"task_reject_{task_id}")],
+        ]
+
+        assignee_name = await self._get_display(user_id)
+        try:
+            await context.bot.send_message(
+                chat_id=task["reviewer_id"],
+                text=(
+                    f"🔍 <b>Vazifa tekshiruvga keldi</b>\n\n"
+                    f"{format_task_card(updated, assignee_name)}"
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        except Forbidden:
+            logger.warning(f"Cannot DM reviewer {task['reviewer_id']}")
+
+    async def cb_task_approve(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Reviewer approves: tekshiruvda → tasdiqlandi"""
+        query = update.callback_query
+        user_id = query.from_user.id
+        task_id = query.data.replace("task_approve_", "")
+
+        task = await self.task_service.get_task(task_id)
+        if not task:
+            await query.answer("Vazifa topilmadi.", show_alert=True)
+            return
+
+        if task["reviewer_id"] != user_id:
+            await query.answer("Siz bu vazifaning tekshiruvchisi emassiz!", show_alert=True)
+            return
+
+        if task["status"] != STATUS_UNDER_REVIEW:
+            await query.answer("Bu vazifa hozirda tekshiruvda emas.", show_alert=True)
+            return
+
+        try:
+            await self.task_service.transition_status(task_id, STATUS_APPROVED)
+        except ValueError as e:
+            await query.answer(str(e), show_alert=True)
+            return
+
+        await query.answer("✅ Tasdiqlandi!")
+        await query.edit_message_text(
+            f"✅ <b>Vazifa tasdiqlandi!</b>\n\n"
+            f"<b>Sarlavha:</b> {task.get('title', '—')}\n"
+            f"<b>Holat:</b> ✅ Tasdiqlandi",
+            parse_mode="HTML",
+        )
+
+        # Notify assignee
+        try:
+            await context.bot.send_message(
+                chat_id=task["assigned_to"],
+                text=(
+                    f"✅ <b>Vazifangiz tasdiqlandi!</b>\n\n"
+                    f"<b>Sarlavha:</b> {task.get('title', '—')}\n\n"
+                    "Tabriklaymiz! 🎉"
+                ),
+                parse_mode="HTML",
+            )
+        except Forbidden:
+            pass
+
+        # Notify group
+        try:
+            assignee_name = await self._get_display(task["assigned_to"])
+            await context.bot.send_message(
+                chat_id=task["chat_id"],
+                text=(
+                    f"✅ <b>Vazifa tasdiqlandi!</b>\n\n"
+                    f"<b>Sarlavha:</b> {task.get('title', '—')}\n"
+                    f"<b>Ijrochi:</b> {assignee_name}"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    async def cb_task_reject(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Reviewer rejects — ask for reason, then transition tekshiruvda → qayta_ishlash"""
+        query = update.callback_query
+        user_id = query.from_user.id
+        task_id = query.data.replace("task_reject_", "")
+
+        task = await self.task_service.get_task(task_id)
+        if not task:
+            await query.answer("Vazifa topilmadi.", show_alert=True)
+            return
+
+        if task["reviewer_id"] != user_id:
+            await query.answer("Siz bu vazifaning tekshiruvchisi emassiz!", show_alert=True)
+            return
+
+        if task["status"] != STATUS_UNDER_REVIEW:
+            await query.answer("Bu vazifa hozirda tekshiruvda emas.", show_alert=True)
+            return
+
+        context.user_data["pending_rejection"] = task_id
+        await query.answer()
+        await query.edit_message_text(
+            f"❌ <b>Rad etish</b>\n\n"
+            f"<b>Vazifa:</b> {task.get('title', '—')}\n\n"
+            "Rad etish sababini yozing:",
+            parse_mode="HTML",
+        )
+        return REJECT_REASON
+
     async def reject_reason_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle rejection reason input."""
+        """Process rejection reason text."""
         reason = update.message.text.strip()
         if not reason:
             await update.message.reply_text("❌ Sabab bo'sh bo'lmasligi kerak. Qayta kiriting:")
@@ -1062,442 +870,221 @@ class TaskBot:
             return ConversationHandler.END
 
         try:
-            # Transition task to REVISION status with reason
             task = await self.task_service.transition_status(
-                task_id,
-                STATUS_REVISION,
-                extra={"revision_note": reason}
+                task_id, STATUS_REVISION, extra={"revision_note": reason}
             )
-
-            # Get assignee
-            assignee_id = task.get("assigned_to")
-            assignee_user = await self.user_service.get_user(assignee_id)
-            assignee_name = assignee_user.get("username") or assignee_user.get("first_name", "Noma'lum")
-
-            # Build keyboard for resubmit
-            keyboard = [
-                [InlineKeyboardButton("🔄 Qayta yuborish", callback_data=f"task_resubmit_{task_id}")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-
-            # Notify assignee
-            try:
-                await context.bot.send_message(
-                    chat_id=assignee_id,
-                    text=(
-                        f"❌ *Vazifa qayta ishlashga qaytarildi*\n\n"
-                        f"Sabab: {reason}\n\n"
-                        f"{format_task_card(task, f'@{assignee_name}')}"
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=reply_markup
-                )
-            except Forbidden:
-                logger.warning(f"Cannot send DM to assignee {assignee_id}")
-
-            await update.message.reply_text("✅ Vazifa qayta ishlashga qaytarildi.")
-
         except ValueError as e:
             await update.message.reply_text(f"❌ Xatolik: {e}")
-        except Exception as e:
-            logger.error(f"Error in reject_reason_handler: {e}")
-            await update.message.reply_text("❌ Xatolik yuz berdi.")
+            context.user_data.pop("pending_rejection", None)
+            return ConversationHandler.END
 
-        # Clear context
+        assignee_name = await self._get_display(task["assigned_to"])
+        await update.message.reply_text(
+            f"🔄 Vazifa qayta ishlashga qaytarildi.\nIjrochi: {assignee_name}"
+        )
+
+        # Notify assignee with resubmit button
+        keyboard = [
+            [InlineKeyboardButton("✅ Qayta yuborish", callback_data=f"task_resubmit_{task_id}")]
+        ]
+        try:
+            await context.bot.send_message(
+                chat_id=task["assigned_to"],
+                text=(
+                    f"🔄 <b>Vazifa qayta ishlashga qaytarildi</b>\n\n"
+                    f"<b>Sarlavha:</b> {task.get('title', '—')}\n"
+                    f"<b>Sabab:</b> {reason}\n\n"
+                    "Tuzatib, qayta yuboring."
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        except Forbidden:
+            logger.warning(f"Cannot DM assignee {task['assigned_to']}")
+
         context.user_data.pop("pending_rejection", None)
         return ConversationHandler.END
 
-    # ========================================================================
-    # NEW CALLBACK HANDLERS
-    # ========================================================================
-
-    async def cb_task_done(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task done callback."""
-        query = update.callback_query
-        await query.answer("✅ Topshirildi!", show_alert=False)
-
-        user_id = query.from_user.id
-        task_id = query.data.replace("task_done_", "")
-
-        # Get task
-        task = await self.task_service.get_task(task_id)
-        if not task:
-            await query.edit_message_text("❌ Vazifa topilmadi.")
-            return
-
-        # Verify user is the assignee
-        if task.get("assigned_to") != user_id:
-            await query.edit_message_text("❌ Siz bu vazifani bajarish uchun ruxsatga ega emassiz.")
-            return
-
-        try:
-            # Transition to UNDER_REVIEW
-            updated_task = await self.task_service.transition_status(task_id, STATUS_UNDER_REVIEW)
-
-            # Get reviewer info
-            reviewer_id = task.get("reviewer_id")
-            reviewer_user = await self.user_service.get_user(reviewer_id)
-            reviewer_name = reviewer_user.get("username") or reviewer_user.get("first_name", "Noma'lum")
-
-            # Update the assignee's message
-            await query.edit_message_text(
-                "✅ Vazifa tekshiruvga yuborildi!\n\n"
-                f"Tekshiruvchi: @{reviewer_name}"
-            )
-
-            # Notify reviewer
-            keyboard = [
-                [InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"task_approve_{task_id}")],
-                [InlineKeyboardButton("❌ Rad etish", callback_data=f"task_reject_{task_id}")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-
-            try:
-                await context.bot.send_message(
-                    chat_id=reviewer_id,
-                    text=f"🔍 *Yangi vazifa tekshiruvda*\n\n{format_task_card(updated_task)}",
-                    parse_mode="HTML",
-                    reply_markup=reply_markup
-                )
-            except Forbidden:
-                logger.warning(f"Cannot send DM to reviewer {reviewer_id}")
-
-            logger.info(f"Task {task_id} submitted for review by {user_id}")
-
-        except ValueError as e:
-            await query.edit_message_text(f"❌ Xatolik: {e}")
-        except Exception as e:
-            logger.error(f"Error in cb_task_done: {e}")
-            await query.edit_message_text("❌ Xatolik yuz berdi.")
-
-    async def cb_task_approve(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task approve callback."""
-        query = update.callback_query
-        await query.answer("✅ Tasdiqlandi!", show_alert=False)
-
-        user_id = query.from_user.id
-        task_id = query.data.replace("task_approve_", "")
-
-        # Get task
-        task = await self.task_service.get_task(task_id)
-        if not task:
-            await query.edit_message_text("❌ Vazifa topilmadi.")
-            return
-
-        # Verify user is the reviewer
-        if task.get("reviewer_id") != user_id:
-            await query.edit_message_text("❌ Siz bu vazifani tasdiqlash uchun ruxsatga ega emassiz.")
-            return
-
-        try:
-            # Transition to APPROVED
-            await self.task_service.transition_status(task_id, STATUS_APPROVED)
-
-            # Get assignee
-            assignee_id = task.get("assigned_to")
-
-            # Update reviewer's message
-            await query.edit_message_text("✅ Vazifa tasdiqlandi!")
-
-            # Notify assignee
-            try:
-                await context.bot.send_message(
-                    chat_id=assignee_id,
-                    text="✅ *Vazifangiz tasdiqlandi!*\n\n"
-                         "Tabriklaymiz, vazifa muvaffaqiyatli yakunlandi! 🎉",
-                    parse_mode="Markdown"
-                )
-            except Forbidden:
-                logger.warning(f"Cannot send DM to assignee {assignee_id}")
-
-            logger.info(f"Task {task_id} approved by reviewer {user_id}")
-
-        except ValueError as e:
-            await query.edit_message_text(f"❌ Xatolik: {e}")
-        except Exception as e:
-            logger.error(f"Error in cb_task_approve: {e}")
-            await query.edit_message_text("❌ Xatolik yuz berdi.")
-
-    async def cb_task_reject(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task reject callback."""
-        query = update.callback_query
-        await query.answer()
-
-        user_id = query.from_user.id
-        task_id = query.data.replace("task_reject_", "")
-
-        # Get task
-        task = await self.task_service.get_task(task_id)
-        if not task:
-            await query.edit_message_text("❌ Vazifa topilmadi.")
-            return
-
-        # Verify user is the reviewer
-        if task.get("reviewer_id") != user_id:
-            await query.edit_message_text("❌ Siz bu vazifani rad etish uchun ruxsatga ega emassiz.")
-            return
-
-        # Store task_id and ask for reason
-        context.user_data["pending_rejection"] = task_id
-
-        await query.edit_message_text("❌ Rad etish sababini yozing:")
-
-        # Enter REJECT_REASON state (return special marker)
-        # We'll handle this via a separate conversation handler
-        return REJECT_REASON
-
     async def cb_task_resubmit(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle task resubmit callback."""
+        """Employee resubmits after revision: qayta_ishlash → tekshiruvda"""
         query = update.callback_query
-        await query.answer()
-
         user_id = query.from_user.id
         task_id = query.data.replace("task_resubmit_", "")
 
-        # Get task
         task = await self.task_service.get_task(task_id)
         if not task:
-            await query.edit_message_text("❌ Vazifa topilmadi.")
+            await query.answer("Vazifa topilmadi.", show_alert=True)
             return
 
-        # Verify user is the assignee
-        if task.get("assigned_to") != user_id:
-            await query.edit_message_text("❌ Siz bu vazifani qayta yuborish uchun ruxsatga ega emassiz.")
+        if task["assigned_to"] != user_id:
+            await query.answer("Bu sizning vazifangiz emas!", show_alert=True)
+            return
+
+        if task["status"] != STATUS_REVISION:
+            await query.answer("Bu vazifa qayta ishlash holatida emas.", show_alert=True)
             return
 
         try:
-            # Transition to UNDER_REVIEW
-            updated_task = await self.task_service.transition_status(task_id, STATUS_UNDER_REVIEW)
-
-            # Get reviewer
-            reviewer_id = task.get("reviewer_id")
-            reviewer_user = await self.user_service.get_user(reviewer_id)
-            reviewer_name = reviewer_user.get("username") or reviewer_user.get("first_name", "Noma'lum")
-
-            # Update assignee's message
-            await query.edit_message_text(
-                "🔄 Vazifa qayta yuborildi!\n\n"
-                f"Tekshiruvchi: @{reviewer_name}"
-            )
-
-            # Notify reviewer
-            keyboard = [
-                [InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"task_approve_{task_id}")],
-                [InlineKeyboardButton("❌ Rad etish", callback_data=f"task_reject_{task_id}")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-
-            try:
-                await context.bot.send_message(
-                    chat_id=reviewer_id,
-                    text=f"🔄 *Vazifa qayta yuborildi*\n\n{format_task_card(updated_task)}",
-                    parse_mode="HTML",
-                    reply_markup=reply_markup
-                )
-            except Forbidden:
-                logger.warning(f"Cannot send DM to reviewer {reviewer_id}")
-
-            logger.info(f"Task {task_id} resubmitted by {user_id}")
-
+            updated = await self.task_service.transition_status(task_id, STATUS_UNDER_REVIEW)
         except ValueError as e:
-            await query.edit_message_text(f"❌ Xatolik: {e}")
-        except Exception as e:
-            logger.error(f"Error in cb_task_resubmit: {e}")
-            await query.edit_message_text("❌ Xatolik yuz berdi.")
+            await query.answer(str(e), show_alert=True)
+            return
+
+        reviewer_name = await self._get_display(task["reviewer_id"])
+        await query.answer("✅ Qayta yuborildi!")
+        await query.edit_message_text(
+            f"🔄 Vazifa qayta yuborildi!\nTekshiruvchi: {reviewer_name}"
+        )
+
+        # Notify reviewer
+        keyboard = [
+            [InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"task_approve_{task_id}")],
+            [InlineKeyboardButton("❌ Rad etish", callback_data=f"task_reject_{task_id}")],
+        ]
+        assignee_name = await self._get_display(user_id)
+        try:
+            await context.bot.send_message(
+                chat_id=task["reviewer_id"],
+                text=(
+                    f"🔄 <b>Vazifa qayta yuborildi</b>\n\n"
+                    f"{format_task_card(updated, assignee_name)}"
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        except Forbidden:
+            logger.warning(f"Cannot DM reviewer {task['reviewer_id']}")
 
     # ========================================================================
     # ERROR HANDLER
     # ========================================================================
 
     async def error_handler(self, update: object, context: ContextTypes.DEFAULT_TYPE):
-        """Handle errors from the bot."""
         logger.error(f"Exception while handling update: {context.error}")
-
-        # Log traceback
         logger.error(format_exc())
 
 
 # ============================================================================
-# MAIN ENTRY POINT
+# REMINDERS
 # ============================================================================
 
+
 async def send_reminders(context: ContextTypes.DEFAULT_TYPE):
-    """
-    Send reminders for pending tasks.
-    Runs on interval schedule (every 5 minutes checks for tasks needing reminders).
-    Also handles overdue tasks and imminent deadline warnings.
-    """
     bot = context.bot_data.get("bot_instance")
     if not bot:
-        logger.warning("Bot instance not found in context")
         return
 
-    # Check current hour in UTC
     current_hour = datetime.utcnow().hour
-
-    # Only send during business hours (9 AM - 8 PM UTC) for regular reminders
-    # But always check for overdue and due-soon tasks
     is_business_hours = REMINDER_START_HOUR <= current_hour < REMINDER_END_HOUR
 
-    # ========================================================================
-    # 1. Handle overdue tasks (always run, regardless of business hours)
-    # ========================================================================
+    # 1. Mark overdue tasks (always run)
     overdue_tasks = await bot.task_service.get_overdue_tasks()
+    for task in overdue_tasks:
+        task_id = task["task_id"]
+        try:
+            await bot.task_service.transition_status(task_id, STATUS_OVERDUE)
+        except ValueError:
+            continue
 
-    if overdue_tasks:
-        logger.info(f"Found {len(overdue_tasks)} overdue tasks")
+        # Warn assignee
+        title = task.get("title", task.get("description", "—"))
+        try:
+            keyboard = [
+                [InlineKeyboardButton("✅ Bajarildi — yuborish", callback_data=f"task_done_{task_id}")]
+            ]
+            await context.bot.send_message(
+                chat_id=task["assigned_to"],
+                text=f"🚨 <b>Vazifa muddati o'tdi!</b>\n\n<b>Sarlavha:</b> {truncate_text(title, 100)}\n\nIltimos, tezroq bajaring!",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        except Forbidden:
+            pass
 
-        for task in overdue_tasks:
-            task_id = task.get("task_id")
-            title = task.get("title", task.get("description", "Noma'lum"))
-            reviewer_id = task.get("reviewer_id")
-
-            # Transition to OVERDUE status
-            try:
-                await bot.task_service.transition_status(task_id, STATUS_OVERDUE)
-                logger.info(f"Task {task_id} marked as overdue")
-            except ValueError as e:
-                logger.error(f"Error transitioning overdue task {task_id}: {e}")
-                continue
-
-            # Notify reviewer
-            if reviewer_id:
-                try:
-                    await context.bot.send_message(
-                        chat_id=reviewer_id,
-                        text=f"🚨 *Vazifa muddati o'tdi: {truncate_text(title, 100)}*",
-                        parse_mode="Markdown"
-                    )
-                except Forbidden:
-                    logger.warning(f"Cannot send DM to reviewer {reviewer_id}")
-
-    # ========================================================================
-    # 2. Handle tasks due within 24 hours (always run)
-    # ========================================================================
-    tasks_due_soon = await bot.task_service.get_tasks_due_soon(hours=24)
-
-    if tasks_due_soon:
-        logger.info(f"Found {len(tasks_due_soon)} tasks due within 24 hours")
-
-        for task in tasks_due_soon:
-            task_id = task.get("task_id")
-            title = task.get("title", task.get("description", "Noma'lum"))
-            assignee_id = task.get("assigned_to")
-            deadline = task.get("deadline")
-
-            if not assignee_id or not deadline:
-                continue
-
-            # Calculate remaining time
-            remaining = deadline - datetime.now()
-            hours_left = remaining.total_seconds() / 3600
-
-            # Check if we've recently warned about this task (use last_reminder field)
-            cutoff_time = datetime.now() - timedelta(hours=1)  # Warn at most once per hour
-            if task.get("last_reminder") and task["last_reminder"] > cutoff_time:
-                continue
-
-            # Send warning to assignee
+        # Warn reviewer
+        if task.get("reviewer_id"):
             try:
                 await context.bot.send_message(
-                    chat_id=assignee_id,
-                    text=(
-                        f"⚠️ *Vazifa muddati 24 soatdan kam qoldi*\n\n"
-                        f"Vazifa: {truncate_text(title, 150)}\n"
-                        f"Muddat: {deadline.strftime('%d.%m.%Y %H:%M')}\n"
-                        f"Qolgan vaqt: {int(hours_left)} soat"
-                    ),
-                    parse_mode="Markdown"
+                    chat_id=task["reviewer_id"],
+                    text=f"🚨 <b>Vazifa muddati o'tdi</b>\n\n<b>Sarlavha:</b> {truncate_text(title, 100)}",
+                    parse_mode="HTML",
                 )
-
-                # Update last_reminder to avoid spamming
-                await bot.task_service.update_last_reminder(task_id)
-                logger.info(f"Due-soon warning sent for task {task_id}")
-
             except Forbidden:
-                logger.warning(f"Cannot send DM to assignee {assignee_id}")
+                pass
 
-    # ========================================================================
-    # 3. Existing logic for general pending reminders (business hours only)
-    # ========================================================================
+    # 2. Warn about tasks due within 24 hours (always run)
+    due_soon = await bot.task_service.get_tasks_due_soon(hours=24)
+    for task in due_soon:
+        deadline = task.get("deadline")
+        if not deadline:
+            continue
+
+        cutoff = datetime.utcnow() - timedelta(hours=1)
+        if task.get("last_reminder") and task["last_reminder"] > cutoff:
+            continue
+
+        hours_left = (deadline - datetime.utcnow()).total_seconds() / 3600
+        title = task.get("title", task.get("description", "—"))
+        try:
+            await context.bot.send_message(
+                chat_id=task["assigned_to"],
+                text=(
+                    f"⚠️ <b>Muddat yaqinlashmoqda!</b>\n\n"
+                    f"<b>Vazifa:</b> {truncate_text(title, 150)}\n"
+                    f"<b>Muddat:</b> {deadline.strftime('%d.%m.%Y %H:%M')}\n"
+                    f"<b>Qoldi:</b> {int(hours_left)} soat"
+                ),
+                parse_mode="HTML",
+            )
+            await bot.task_service.update_last_reminder(task["task_id"])
+        except Forbidden:
+            pass
+
+    # 3. General reminders (business hours only)
     if not is_business_hours:
-        logger.debug("Outside business hours, skipping general reminders")
         return
 
     tasks = await bot.task_service.get_tasks_due_for_reminder(
         interval_minutes=REMINDER_INTERVAL_MINUTES
     )
-
     if not tasks:
-        logger.debug("No tasks needing general reminders")
         return
 
-    logger.info(f"Sending general reminders for {len(tasks)} tasks")
-
-    # Batch fetch users and groups
-    assignee_ids = list(set(t["assigned_to"] for t in tasks))
-    chat_ids = list(set(t["chat_id"] for t in tasks))
-
-    users = await bot.user_service.get_users_by_ids(assignee_ids)
-    groups = {}
-    for chat_id in chat_ids:
-        group = await bot.group_service.get_group(chat_id)
-        if group:
-            groups[chat_id] = group
-
-    # Send reminders
     for task in tasks:
-        assignee = users.get(task["assigned_to"])
-        if not assignee:
-            logger.warning(f"Assignee not found for task {task['task_id']}")
-            continue
-
-        group = groups.get(task["chat_id"])
-        group_name = group.get("title", "Noma'lum Guruh") if group else "Noma'lum Guruh"
-
-        age = datetime.utcnow() - task["created_at"]
-        age_str = f"{age.days} kun, {age.seconds // 3600} soat"
-
-        # Create keyboard (disabled if already completed)
+        title = task.get("title", task.get("description", "—"))
         keyboard = [
-            [InlineKeyboardButton("✅ Bajarildi", callback_data=f"complete_{task['task_id']}")]
+            [InlineKeyboardButton("✅ Bajarildi — yuborish", callback_data=f"task_done_{task['task_id']}")]
         ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-
         try:
             await context.bot.send_message(
                 chat_id=task["assigned_to"],
                 text=(
-                    f"⏰ *Vazifa Eslatmasi*\n\n"
-                    f"Guruh: {group_name}\n"
-                    f"Vazifa: {truncate_text(task['description'], 200)}\n"
-                    f"Kutilmoqda: {age_str}\n\n"
-                    f"Iltimos, bu vazifani tezroq bajaring!"
+                    f"⏰ <b>Vazifa eslatmasi</b>\n\n"
+                    f"<b>Vazifa:</b> {truncate_text(title, 200)}\n\n"
+                    "Iltimos, tezroq bajaring!"
                 ),
-                parse_mode="Markdown",
-                reply_markup=reply_markup
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
             )
-
-            # Update last reminder time
             await bot.task_service.update_last_reminder(task["task_id"])
-            logger.info(f"Reminder sent for task {task['task_id']}")
-
         except Forbidden:
-            logger.warning(f"Cannot send DM to user {task['assigned_to']}")
+            pass
         except Exception as e:
-            logger.error(f"Error sending reminder: {e}")
+            logger.error(f"Reminder error: {e}")
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
 
 
 def main():
-    """Main entry point."""
     if not BOT_TOKEN:
-        logger.error("BOT_TOKEN not set in environment variables")
+        logger.error("BOT_TOKEN not set!")
         return
 
-    # Create bot instance
     bot = TaskBot()
 
-    # Build application
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
@@ -1505,70 +1092,67 @@ def main():
         .build()
     )
 
-    # Store bot instance in application for scheduler access
     application.bot_data["bot_instance"] = bot
 
-    # Register handlers
-    application.add_handler(CommandHandler("start", bot.start))
-    application.add_handler(CommandHandler("boshlash", bot.start))  # Alias
-    application.add_handler(CommandHandler("yordam", bot.help_command))
-    application.add_handler(CommandHandler("help", bot.help_command))  # Alias
-    application.add_handler(CommandHandler("rolbelgila", bot.set_role))
-    application.add_handler(CommandHandler("vazifalarim", bot.my_tasks))
-    application.add_handler(CommandHandler("bajarildi", bot.complete_task))
-    application.add_handler(CommandHandler("vazifalar", bot.view_all_tasks))
-    application.add_handler(CommandHandler("statistika", bot.stats))
-    application.add_handler(CommandHandler("hisobot", bot.report))
-    application.add_handler(CommandHandler("rollar", bot.list_roles))
+    # --- Conversation handlers (must be registered FIRST) ---
 
-    # Multi-step /topshirish ConversationHandler
+    # Multi-step task assignment
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("topshirish", bot.assign_start)],
         states={
             TASK_TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, bot.assign_title)],
             TASK_DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, bot.assign_description)],
             TASK_DEADLINE: [MessageHandler(filters.TEXT & ~filters.COMMAND, bot.assign_deadline)],
-            TASK_ASSIGNEE: [CallbackQueryHandler(bot.assign_assignee)],
-            TASK_REVIEWER: [CallbackQueryHandler(bot.assign_reviewer)],
-            TASK_CONFIRM: [CallbackQueryHandler(bot.assign_confirm)],
+            TASK_ASSIGNEE: [CallbackQueryHandler(bot.assign_assignee, pattern=r"^assignee_")],
+            TASK_REVIEWER: [CallbackQueryHandler(bot.assign_reviewer, pattern=r"^reviewer_")],
+            TASK_CONFIRM: [CallbackQueryHandler(bot.assign_confirm, pattern=r"^(confirm|cancel)_assign$")],
         },
         fallbacks=[CommandHandler("bekor", bot.cancel_assign)],
     )
     application.add_handler(conv_handler)
 
-    # REJECT_REASON conversation handler (separate, for rejection flow)
-    reject_conv_handler = ConversationHandler(
-        entry_points=[CallbackQueryHandler(bot.cb_task_reject, pattern=r"^task_reject_.+$")],
+    # Rejection reason flow
+    reject_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(bot.cb_task_reject, pattern=r"^task_reject_")],
         states={
             REJECT_REASON: [MessageHandler(filters.TEXT & ~filters.COMMAND, bot.reject_reason_handler)],
         },
         fallbacks=[CommandHandler("bekor", bot.cancel_assign)],
     )
-    application.add_handler(reject_conv_handler)
+    application.add_handler(reject_conv)
 
-    # Callback handlers for task workflow
-    application.add_handler(CallbackQueryHandler(bot.callback_handler))
-    application.add_handler(CallbackQueryHandler(bot.cb_task_done, pattern=r"^task_done_.+$"))
-    application.add_handler(CallbackQueryHandler(bot.cb_task_approve, pattern=r"^task_approve_.+$"))
-    application.add_handler(CallbackQueryHandler(bot.cb_task_resubmit, pattern=r"^task_resubmit_.+$"))
+    # --- Simple command handlers ---
+    application.add_handler(CommandHandler("start", bot.start))
+    application.add_handler(CommandHandler("boshlash", bot.start))
+    application.add_handler(CommandHandler("yordam", bot.help_command))
+    application.add_handler(CommandHandler("help", bot.help_command))
+    application.add_handler(CommandHandler("rolbelgila", bot.set_role))
+    application.add_handler(CommandHandler("vazifalarim", bot.my_tasks))
+    application.add_handler(CommandHandler("vazifalar", bot.view_all_tasks))
+    application.add_handler(CommandHandler("statistika", bot.stats))
+    application.add_handler(CommandHandler("hisobot", bot.report))
+    application.add_handler(CommandHandler("rollar", bot.list_roles))
 
-    # Track user activity on all messages
+    # --- Callback handlers (pattern-specific, no catch-all) ---
+    application.add_handler(CallbackQueryHandler(bot.cb_task_done, pattern=r"^task_done_"))
+    application.add_handler(CallbackQueryHandler(bot.cb_task_approve, pattern=r"^task_approve_"))
+    application.add_handler(CallbackQueryHandler(bot.cb_task_resubmit, pattern=r"^task_resubmit_"))
+
+    # --- Track user activity ---
     application.add_handler(
         MessageHandler(filters.ALL & ~filters.COMMAND, bot.track_user),
-        group=-1
+        group=-1,
     )
 
-    # Add error handler
     application.add_error_handler(bot.error_handler)
 
-    # Schedule reminder job (interval-based instead of cron)
+    # --- Reminders ---
     application.job_queue.run_repeating(
         send_reminders,
         interval=timedelta(seconds=REMINDER_CHECK_INTERVAL_SECONDS),
-        first=10  # Start 10 seconds after bot starts
+        first=10,
     )
 
-    # Start bot
     logger.info("Bot ishga tushdi...")
     try:
         application.run_polling(allowed_updates=Update.ALL_TYPES)
