@@ -1,0 +1,16 @@
+# Telegram Task Management Bot - Dependencies
+
+# Telegram Bot API wrapper
+python-telegram-bot==20.7
+
+# Async MongoDB driver
+motor==3.3.2
+
+# APScheduler for task scheduling (optional - using built-in job queue)
+apscheduler==3.10.4
+
+# Environment variables
+python-dotenv==1.0.0
+
+# PyMongo for MongoDB (motor dependency)
+pymongo==4.6.1
